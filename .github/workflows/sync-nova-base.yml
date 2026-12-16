@@ -76,34 +76,50 @@ jobs:
             git diff --stat chains/ xcm/ icons/
           fi
 
-      # A sync is a snapshot of upstream. The newest one contains everything the
-      # older ones did, so there is one branch, force-updated on each change. The
-      # previous design opened a PR per day; 31 of them piled up by 2026-08-11, and
-      # from 2026-08-01 every run failed once Actions could no longer open PRs.
+      # Each sync goes to its own branch named after the nova commit and is never
+      # force-pushed, so a PR that has been reviewed cannot have new content slipped
+      # under its approval. Older sync branches are deleted only when no open PR
+      # uses them. (The previous design opened a PR per day; from 2026-08-01 every
+      # run failed once Actions could no longer open PRs.)
       - name: Push sync branch
         if: steps.check_output.outputs.output_changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B sync/nova-base
-          git add nova-base chains/ xcm/ icons/
-          git commit -q -m "chore: sync from nova-base (${NOVA_COMMIT})"
-          git push -f origin sync/nova-base
-          git diff --stat HEAD~1 -- chains/ xcm/ icons/ | tail -1 > "$RUNNER_TEMP/stat.txt"
+          BR="sync/nova-base-${NOVA_COMMIT}"
+          echo "SYNC_BRANCH=$BR" >> "$GITHUB_ENV"
+          if git ls-remote --exit-code --heads origin "$BR" >/dev/null; then
+            echo "$BR already exists; nothing new to push"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -b "$BR"
+            git add nova-base chains/ xcm/ icons/
+            git commit -q -m "chore: sync from nova-base (${NOVA_COMMIT})"
+            git push origin "$BR"
+          fi
+          git diff --stat "origin/${{ github.event.repository.default_branch || 'main' }}" -- chains/ xcm/ icons/ | tail -1 > "$RUNNER_TEMP/stat.txt"
+          inpr=$(gh pr list --repo "$REPO" --state open --json headRefName --jq '.[].headRefName')
+          git ls-remote --heads origin 'sync/nova-base-*' | awk '{sub("refs/heads/","",$2); print $2}' | while read -r old; do
+            [ "$old" = "$BR" ] && continue
+            if printf '%s\n' "$inpr" | grep -qx "$old"; then echo "keeping $old (open PR)"; continue; fi
+            git push origin --delete "$old" && echo "deleted superseded $old"
+          done
 
       - name: Open or update the tracking issue
         if: steps.check_output.outputs.output_changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          BASE: ${{ github.event.repository.default_branch }}
+          BASE: ${{ github.event.repository.default_branch || 'main' }}
         run: |
           stat=$(cat "$RUNNER_TEMP/stat.txt")
           body=$(printf '%s\n\n%s\n\n%s\n\n%s\n' \
-            "Nova Base sync is ready on branch \`sync/nova-base\` (nova-utils \`${NOVA_COMMIT}\`)." \
+            "Nova Base sync is ready on branch \`${SYNC_BRANCH}\` (nova-utils \`${NOVA_COMMIT}\`)." \
             "Changes: ${stat}" \
-            "Review: https://github.com/${REPO}/compare/${BASE}...sync/nova-base" \
-            "Open a PR from \`sync/nova-base\` so CI runs on it. A newer sync force-updates the branch, so an open PR picks it up.")
+            "Review: https://github.com/${REPO}/compare/${BASE}...${SYNC_BRANCH}" \
+            "Open a PR from \`${SYNC_BRANCH}\` so CI runs on it. A newer sync arrives on a new branch; close the older PR then.")
           num=$(gh issue list --repo "$REPO" --state open --label sync --search "Nova Base sync ready in:title" --json number --jq '.[0].number // empty')
           if [ -n "$num" ]; then
             gh issue comment "$num" --repo "$REPO" --body "$body"
