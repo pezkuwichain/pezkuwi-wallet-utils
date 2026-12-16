@@ -100,10 +100,18 @@ jobs:
             git push origin "$BR"
           fi
           git diff --stat "origin/${{ github.event.repository.default_branch || 'main' }}" -- chains/ xcm/ icons/ | tail -1 > "$RUNNER_TEMP/stat.txt"
-          inpr=$(gh pr list --repo "$REPO" --state open --json headRefName --jq '.[].headRefName')
+          # Delete an older sync branch only when (a) its tip was made by this bot and
+          # (b) a per-branch query confirms no open PR uses it. Any lookup failure
+          # keeps the branch: a leftover branch is harmless, a deleted PR head is not.
           git ls-remote --heads origin 'sync/nova-base-*' | awk '{sub("refs/heads/","",$2); print $2}' | while read -r old; do
             [ "$old" = "$BR" ] && continue
-            if printf '%s\n' "$inpr" | grep -qx "$old"; then echo "keeping $old (open PR)"; continue; fi
+            git fetch -q origin "$old" || { echo "keeping $old (fetch failed)"; continue; }
+            author=$(git log -1 --format=%ae FETCH_HEAD)
+            if [ "$author" != "41898282+github-actions[bot]@users.noreply.github.com" ]; then
+              echo "keeping $old (tip not made by the sync bot)"; continue
+            fi
+            open=$(gh pr list --repo "$REPO" --state open --head "$old" --json number --jq 'length') || { echo "keeping $old (PR lookup failed)"; continue; }
+            [ "$open" = "0" ] || { echo "keeping $old (open PR)"; continue; }
             git push origin --delete "$old" && echo "deleted superseded $old"
           done
 
